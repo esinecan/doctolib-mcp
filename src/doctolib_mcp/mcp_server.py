@@ -174,7 +174,10 @@ def my_appointments(cookie: Optional[str] = None, country: str = "de") -> dict:
     # No explicit cookie: read inside the logged-in browser context (most robust).
     from . import session as _session
     from .booking import normalize_appointments
-    data = _session.authed_request("GET", "/account/appointments.json", country=country)
+    try:
+        data = _session.authed_request("GET", "/account/appointments.json", country=country)
+    except _session.NotLoggedIn as e:
+        return e.envelope()
     return normalize_appointments(data.get("data", {}))
 
 
@@ -182,7 +185,11 @@ def my_appointments(cookie: Optional[str] = None, country: str = "de") -> dict:
 def session_status(country: str = "de") -> dict:
     """Whether the dedicated Doctolib login profile currently holds a live session.
 
-    Reports only. It never opens a login window itself, so it is the safe way to check.
+    Reports only. It never opens a login window itself, so it is the safe way to check — and
+    it is the poll surface for a login started by `initiate_login`: while that window is open
+    this returns login="login_in_progress" with started_s_ago, and once the window is finished
+    or abandoned it settles on login="signed_in" or "signed_out" (read from a real auth probe,
+    not from the child's exit code).
 
     A logged_in=false here does not mean the authenticated tools are unusable: they open the
     login window themselves and retry once the user signs in. Call one of them and let it
@@ -191,6 +198,34 @@ def session_status(country: str = "de") -> dict:
     """
     from . import session as _session
     return _session.status(country)
+
+
+@mcp.tool()
+def initiate_login(country: str = "de") -> dict:
+    """⚠️ OPENS A BROWSER WINDOW ON THE USER'S SCREEN — starts a Doctolib login. ⚠️
+
+    Non-blocking: it returns immediately, in under a second. The login itself continues in
+    that window while the user types their password and any 2FA, which takes as long as it
+    takes. Poll `session_status` for the outcome; do not re-call the tool that failed.
+
+    Do NOT call this to check whether a session exists — that is `session_status`, which
+    opens nothing. This is for when a tool has already come back with an auth_expired error
+    and the user wants to sign in.
+
+    Attended contexts only. A scheduled run, a sentinel or any headless worker has nobody in
+    front of the screen to type a password, and the window will simply sit there and time out.
+
+    Single-flighted, so repeated calls are safe but pointless: the second call returns
+    login_in_progress, which is information, not progress. It never opens a second window.
+
+    Returns one of: {"status": "already_signed_in"} (a session probe runs first, so calling
+    this on a live session opens nothing), {"status": "login_started", ...},
+    {"status": "login_in_progress", "started_s_ago": N}, or {"status": "cooldown",
+    "retry_after_s": N} after a recent failed attempt. No confirm argument: this writes
+    nothing to Doctolib, and the user does the authenticating.
+    """
+    from . import session as _session
+    return _session.start_login(country)
 
 
 @mcp.tool()
@@ -228,6 +263,8 @@ def cancel_appointment(
             "GET", f"/appointment_modification_reasons/cancellations?appointment_id={appointment_id}",
             country=country,
         )
+    except _session.NotLoggedIn as e:
+        return e.envelope()
     except Exception as e:
         reasons = {"_error": str(e)[:200]}
 
@@ -273,6 +310,8 @@ def abort_booking_draft(country: str = "de") -> dict:
     try:
         _session.authed_request("DELETE", "/online_booking/draft.json", country=country)
         return {"aborted": True}
+    except _session.NotLoggedIn as e:
+        return e.envelope()
     except Exception as e:
         return {"aborted": False, "note": f"no draft to release, or delete failed: {str(e)[:150]}"}
 
@@ -339,14 +378,18 @@ def book_appointment(
             },
         }
 
+    from . import session as _session
     from .booking import DoctolibBookingClient
 
-    with DoctolibBookingClient(country=country) as c:
-        return c.book(
-            start_date=start_date, profile_id=profile_id, visit_motive_ids=motives,
-            agenda_ids=agendas, practice_ids=practices, insurance_sector=insurance_sector,
-            new_patient=new_patient, patient_name=patient_name, resume_url=resume_url,
-        )
+    try:
+        with DoctolibBookingClient(country=country) as c:
+            return c.book(
+                start_date=start_date, profile_id=profile_id, visit_motive_ids=motives,
+                agenda_ids=agendas, practice_ids=practices, insurance_sector=insurance_sector,
+                new_patient=new_patient, patient_name=patient_name, resume_url=resume_url,
+            )
+    except _session.NotLoggedIn as e:
+        return e.envelope()
 
 
 @mcp.tool()

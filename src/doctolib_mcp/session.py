@@ -24,6 +24,12 @@ own `NotLoggedIn`, run `doctolib login` as a subprocess, and retry once if it ex
 the auto-login block further down for why it is a subprocess, how to switch it off with
 `DOCTOLIB_AUTO_LOGIN=0` for unattended callers, and how it backs off and serialises.
 
+`start_login()` is the same child spawned the other way: non-blocking, for the `initiate_login`
+MCP tool. It returns a state in well under a second and the caller polls `status()` for the
+outcome. Both paths share one lock and one cooldown map, so a login already in flight is
+reported, never duplicated — two windows on one profile dir is not a race the OS would let us
+win anyway.
+
 The read path is deliberately excluded. `try_cookie` never prompts and never raises, so a
 plain search falls back to the anonymous public view instead of opening a browser.
 """
@@ -46,8 +52,33 @@ SESSION_ROOT = Path(__file__).resolve().parent.parent.parent / ".session"
 _AUTH_PROBE = "/account/appointments.json"
 
 
+# The one message the authenticated paths raise with, so the envelope the model sees always
+# names both remedies: the tool that opens the window, and the CLI for a human at a terminal.
+_NO_SESSION = (
+    "no live session. Call `initiate_login` (opens a window on the user's screen) "
+    "or run `doctolib login`"
+)
+
+
 class NotLoggedIn(DoctolibError):
-    pass
+    """No live session for this profile.
+
+    Carries the error taxonomy's `auth_expired` kind, plus the remedy as a *branchable field*
+    (`detail.login_tool`) rather than prose a model would have to regex out of the message.
+    The MCP layer returns `envelope()` instead of letting this raise across the boundary — a
+    raised exception becomes framework prose no agent can branch on.
+    """
+
+    kind = "auth_expired"
+
+    def envelope(self) -> dict:
+        return {
+            "error": {
+                "kind": self.kind,
+                "message": str(self) or _NO_SESSION,
+                "detail": {"login_tool": "initiate_login"},
+            }
+        }
 
 
 def _profile_dir(country: str) -> Path:
@@ -123,21 +154,56 @@ def login(country: str = "de", timeout_s: int = 300) -> dict:
     return {"logged_in": True, "country": country, "profile": str(_profile_dir(country))}
 
 
-def status(country: str = "de") -> dict:
-    """Report whether the stored session is currently live, without prompting."""
+def _probe(country: str) -> bool:
+    """The observable auth signal: open the stored profile headless and ask the API.
+
+    Single source of truth for "is this session live". `status`, the login reaper and
+    `start_login` all read *this*, so no caller ever classifies a login off an exit code or
+    off the clock. Never raises: a missing profile, or a browser that will not open, is a
+    False. Note that a running login child holds an exclusive lock on the profile dir, so
+    this also reads False (slowly) while one is open — which is why every caller checks the
+    login registry before it probes.
+    """
     if not (SESSION_ROOT / country).exists():
-        return {"logged_in": False, "reason": "no session profile. Run `doctolib login`"}
+        return False
     sync_playwright = _require_playwright()
     base = _base(country)
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            user_data_dir=str(_profile_dir(country)), headless=True,
-        )
-        try:
-            live = _is_authed(ctx, base)
-        finally:
-            ctx.close()
+    try:
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                user_data_dir=str(_profile_dir(country)), headless=True,
+            )
+            try:
+                return _is_authed(ctx, base)
+            finally:
+                ctx.close()
+    except Exception:
+        return False
+
+
+def status(country: str = "de") -> dict:
+    """Report whether the stored session is currently live, without prompting.
+
+    Also the poll surface for a login started by `start_login`: while that child runs this
+    reports `login: "login_in_progress"` without touching the profile, and once it exits the
+    reaper classifies it by re-probing and the answer here becomes signed_in or signed_out.
+    """
+    started_ago = _reap_login_proc(country)
+    if started_ago is not None:
+        return {
+            "logged_in": False,
+            "country": country,
+            "login": "login_in_progress",
+            "started_s_ago": int(started_ago),
+            "reason": ("a login window is open on the user's screen; waiting for them to "
+                       "finish signing in. Poll this again in a few seconds."),
+        }
+    if not (SESSION_ROOT / country).exists():
+        return {"logged_in": False, "country": country, "login": "signed_out",
+                "reason": "no session profile. Run `doctolib login`"}
+    live = _probe(country)
     return {"logged_in": live, "country": country,
+            "login": "signed_in" if live else "signed_out",
             "reason": None if live else "session expired. Run `doctolib login`"}
 
 
@@ -155,7 +221,7 @@ def cookie_header(country: str = "de") -> str:
         )
         try:
             if not _is_authed(ctx, base):
-                raise NotLoggedIn("no live session. Run `doctolib login`")
+                raise NotLoggedIn(_NO_SESSION)
             cookies = ctx.cookies(base)
         finally:
             ctx.close()
@@ -227,6 +293,13 @@ _auto_login_lock = threading.Lock()
 _auto_login_last_failure: dict[str, float] = {}
 _auto_login_last_success: dict[str, float] = {}
 
+# Logins started non-blockingly by `start_login`, per country: the live child and when it
+# began. The blocking auto-login path has no handle to keep here (subprocess.run owns it),
+# so it records its start time in _login_started_at and is detected instead by the lock
+# being held — see start_login.
+_login_procs: dict[str, tuple["subprocess.Popen", float]] = {}
+_login_started_at: dict[str, float] = {}
+
 
 def auto_login_enabled() -> bool:
     """False when DOCTOLIB_AUTO_LOGIN is set to 0/false/no. Defaults to enabled."""
@@ -248,6 +321,26 @@ def try_auto_login(country: str = "de", timeout_s: float = _AUTO_LOGIN_TIMEOUT) 
         return _try_auto_login_locked(country, timeout_s)
 
 
+def _login_child(country: str, timeout_s: float) -> tuple[list[str], dict, int]:
+    """argv/env/creationflags for one `doctolib login` child. One command, two callers.
+
+    `try_auto_login` runs it blocking and `start_login` runs it under Popen, but the child
+    itself is identical either way — including DOCTOLIB_AUTO_LOGIN=0, so a login subprocess
+    can never trigger a login of its own and recurse.
+
+    CREATE_NO_WINDOW suppresses the *helper's* console. The browser it launches is a separate
+    process and stays visible, in the viewport, which is the whole point: `login()` runs
+    headless=False with a normal viewport and no offscreen positioning.
+    """
+    src_root = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_root + os.pathsep + env.get("PYTHONPATH", "")
+    env["DOCTOLIB_AUTO_LOGIN"] = "0"
+    argv = [sys.executable, "-m", "doctolib_mcp.cli", "login",
+            "--country", country, "--timeout", str(int(timeout_s))]
+    return argv, env, getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _try_auto_login_locked(country: str, timeout_s: float) -> bool:
     now = time.monotonic()
     won = _auto_login_last_success.get(country)
@@ -257,20 +350,11 @@ def _try_auto_login_locked(country: str, timeout_s: float) -> bool:
     if last is not None and now - last < _AUTO_LOGIN_COOLDOWN:
         return False
 
-    src_root = str(Path(__file__).resolve().parent.parent)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = src_root + os.pathsep + env.get("PYTHONPATH", "")
-    # The child must not try to auto-login again; it *is* the login.
-    env["DOCTOLIB_AUTO_LOGIN"] = "0"
-
-    # CREATE_NO_WINDOW keeps the helper's console from flashing. The browser it launches is
-    # a separate process and stays visible, which is the whole point.
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    argv, env, flags = _login_child(country, timeout_s)
+    _login_started_at[country] = now
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "doctolib_mcp.cli", "login",
-             "--country", country, "--timeout", str(int(timeout_s))],
-            env=env, capture_output=True, text=True,
+            argv, env=env, capture_output=True, text=True,
             timeout=timeout_s + 30, creationflags=flags,
         )
         ok = proc.returncode == 0
@@ -285,6 +369,122 @@ def _try_auto_login_locked(country: str, timeout_s: float) -> bool:
         _auto_login_last_success.pop(country, None)
         _auto_login_last_failure[country] = time.monotonic()
     return ok
+
+
+# ------------------------------------------------------- non-blocking login initiation
+#
+# Same child, same lock, same cooldown as auto-login — the only difference is that nobody
+# waits for it. Auto-login is right for an authenticated tool call that can afford to block
+# and then answer; it is wrong for a model that just wants a login *started*, because a call
+# that waits for a human to type a password and a 2FA code is indistinguishable, from the
+# agent's side, from a hung server. So this returns in well under a second, always, and the
+# outcome is read back from `status()`.
+#
+# The two paths must never open two windows. They share `_auto_login_lock`: an auto-login in
+# flight holds it for the whole blocking run, and this one *tries* the lock rather than
+# waiting on it, so a login already under way is reported as login_in_progress instead of
+# spawning a second window onto a profile dir Chromium locks exclusively anyway.
+
+
+def _reap_login_proc(country: str) -> Optional[float]:
+    """Seconds since a spawned login started, or None if there is not one running.
+
+    On the way past, reaps an exited child and classifies it by re-running the observable
+    probe rather than trusting its exit code: a child can exit 0 and still leave no live
+    session (and, killed from outside, exits non-zero having possibly succeeded). The
+    success/failure cooldown maps are updated from that probe, so a login that died engages
+    the same backoff as one that timed out.
+    """
+    ent = _login_procs.get(country)
+    if ent is None:
+        return None
+    proc, started = ent
+    if proc.poll() is None:
+        return time.monotonic() - started
+    _login_procs.pop(country, None)
+    _cookie_cache.pop(country, None)   # the old negative cache would mask a new session
+    if _probe(country):
+        _auto_login_last_failure.pop(country, None)
+        _auto_login_last_success[country] = time.monotonic()
+    else:
+        _auto_login_last_success.pop(country, None)
+        _auto_login_last_failure[country] = time.monotonic()
+    return None
+
+
+def start_login(country: str = "de", timeout_s: float = _AUTO_LOGIN_TIMEOUT) -> dict:
+    """Start an interactive login and return immediately. Never blocks, never raises.
+
+    Returns one of four success-shaped dicts — already_signed_in / login_started /
+    login_in_progress / cooldown — or, only if the spawn itself fails, a schema_drift
+    envelope. A login the human abandons is a *state* here, not an exception; it surfaces as
+    the cooldown that follows, via `status()`.
+
+    State machine: idle -> login_in_progress -> signed_in | failed (-> cooldown -> idle).
+    """
+    # Non-blocking acquire: a held lock means the auto-login path is mid-login. Waiting for
+    # it would be exactly the multi-minute block this tool exists to avoid.
+    if not _auto_login_lock.acquire(blocking=False):
+        began = _login_started_at.get(country, time.monotonic())
+        return {"status": "login_in_progress", "country": country,
+                "started_s_ago": int(max(0.0, time.monotonic() - began)),
+                "note": "a login is already running (auto-login); no second window was opened",
+                "poll": "session_status"}
+    try:
+        return _start_login_locked(country, timeout_s)
+    finally:
+        _auto_login_lock.release()
+
+
+def _start_login_locked(country: str, timeout_s: float) -> dict:
+    # Registry before probe, deliberately: while a login child is up it holds Chromium's
+    # exclusive lock on the profile dir, so probing would stall and then lie (False).
+    running = _reap_login_proc(country)
+    if running is not None:
+        return {"status": "login_in_progress", "country": country,
+                "started_s_ago": int(running), "poll": "session_status"}
+
+    # The cheap probe, before any spawn, so calling this on a live session opens nothing.
+    # It also satisfies the no-context-open precondition the spawn inherits from
+    # try_auto_login: _probe closes its persistent context in a finally, so the profile lock
+    # is free by the time we get here.
+    if _probe(country):
+        return {
+            "status": "already_signed_in",
+            "country": country,
+            # The auth probe is boolean-only — Doctolib's account identity is not read back
+            # anywhere in this repo, so there is nothing honest to put here.
+            "identity": None,
+            "note": "a live session already exists; nothing was opened",
+        }
+
+    now = time.monotonic()
+    last = _auto_login_last_failure.get(country)
+    if last is not None and now - last < _AUTO_LOGIN_COOLDOWN:
+        return {"status": "cooldown", "country": country,
+                "retry_after_s": int(_AUTO_LOGIN_COOLDOWN - (now - last)) + 1,
+                "note": "a recent login attempt failed; not reopening a window yet"}
+
+    argv, env, flags = _login_child(country, timeout_s)
+    try:
+        proc = subprocess.Popen(argv, env=env, creationflags=flags,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        # The one case that is genuinely an error rather than a state: we could not even
+        # start the child, which is the environment's problem, not the session's.
+        return {"error": {"kind": "schema_drift",
+                          "message": f"could not spawn the login helper: {str(e)[:200]}",
+                          "detail": {"cause": "environment", "argv": argv[:4]}}}
+
+    _login_procs[country] = (proc, now)
+    _login_started_at[country] = now
+    _auto_login_last_success.pop(country, None)
+    return {"status": "login_started",
+            "note": "a browser window is now open on the user's screen",
+            "poll": "session_status",
+            "timeout_s": int(timeout_s),
+            "country": country,
+            "pid": proc.pid}
 
 
 def authed_request(
@@ -336,7 +536,7 @@ def _authed_request_once(
         )
         try:
             if not _is_authed(ctx, base):
-                raise NotLoggedIn("no live session. Run `doctolib login`")
+                raise NotLoggedIn(_NO_SESSION)
 
             if not is_write:
                 r = ctx.request.fetch(base + path, method=method,
@@ -423,7 +623,7 @@ class AuthedBrowser:
                 user_data_dir=str(_profile_dir(self.country)), headless=True,
             )
             if not _is_authed(self._ctx, self.base):
-                raise NotLoggedIn("no live session. Run `doctolib login`")
+                raise NotLoggedIn(_NO_SESSION)
             self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
             # Same-origin page so the CSRF meta tag exists; the funnel calls are same-origin.
             self._page.goto(self.base + "/account/appointments", wait_until="domcontentloaded")

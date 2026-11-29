@@ -45,7 +45,10 @@ from typing import Any, Optional
 
 from .client import COUNTRY_HOSTS, DoctolibError
 
-SESSION_ROOT = Path(__file__).resolve().parent.parent.parent / ".session"
+SESSION_ROOT = Path(
+    os.environ.get("DOCTOLIB_SESSION_DIR")
+    or Path(__file__).resolve().parent.parent.parent / ".session"
+).expanduser()
 
 # How we know login finished: the account appointments API answers 200 with a data
 # envelope only for an authenticated session (it 401/redirects otherwise).

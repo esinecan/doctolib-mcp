@@ -86,7 +86,8 @@ own cookie store in App-Bound Encryption (`v20` / `APPB` keys), so there is no r
 to lift a session cookie out of it offline, and the session cookie is `httpOnly` so
 JavaScript cannot read it either. Rather than fight that, this server owns a separate
 browser profile: a persistent Playwright user-data-dir under `.session/<country>/` that you
-log into once.
+log into once. `DOCTOLIB_SESSION_DIR` moves that root elsewhere, so a second copy of the server,
+such as a daemon's, keeps a session of its own.
 
 ```bash
 PYTHONPATH=src ./.venv/Scripts/python.exe -m doctolib_mcp.cli login

@@ -69,6 +69,14 @@ def isolated_session_root(tmp_path, monkeypatch) -> None:
     _session_module._cookie_cache.clear()
 
 
+@pytest.fixture(autouse=True)
+def isolated_place_cache(monkeypatch) -> None:
+    from doctolib_mcp import client as _client_module
+
+    _client_module._PLACES.clear()
+    monkeypatch.setattr(_client_module._NOMINATIM, "wait", lambda url: None)
+
+
 # --------------------------------------------------------------------------- #
 # Shared fakes
 # --------------------------------------------------------------------------- #

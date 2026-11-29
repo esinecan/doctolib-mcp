@@ -37,6 +37,21 @@ def test_resolve_place_maps_boundingbox_onto_viewport_without_transposition(make
     assert place["gpsPoint"] == {"lat": 52.517, "lng": 13.3889}
 
 
+def test_resolve_place_asks_nominatim_once_per_city_across_clients(make_client):
+    nominatim = [{"lat": "52.5", "lon": "13.4", "boundingbox": ["52.3", "52.7", "13.1", "13.8"]}]
+    calls = []
+
+    def handler(req):
+        calls.append(req.url)
+        return httpx.Response(200, json=nominatim)
+
+    first = make_client(handler).resolve_place("Berlin")
+    first["viewport"]["northeast"]["lat"] = 0.0
+    second = make_client(handler).resolve_place(" berlin ")
+    assert len(calls) == 1
+    assert second["viewport"]["northeast"]["lat"] == 52.7
+
+
 def test_resolve_place_raises_doctoliberror_on_empty_geocoder_result(make_client):
     c = make_client(lambda req: httpx.Response(200, json=[]))
     with pytest.raises(DoctolibError):

@@ -45,19 +45,18 @@ def _read_client(country: str) -> DoctolibClient:
 SPECIALTY_SLUGS = {
     "allgemeinmedizin": "GP / family doctor",
     "hausarztlich-tatige-internist-in": "internist working as GP",
-    "zahnarzt": "dentist",
+    "zahnmedizin": "dentist",
     "chirurg": "surgeon",
     "handchirurg": "hand surgeon",
-    "orthopade": "orthopaedist",
-    "dermatologe": "dermatologist",
-    "augenarzt": "ophthalmologist",
-    "hno-arzt": "ENT",
-    "gynakologe": "gynaecologist",
-    "psychotherapeut": "psychotherapist",
+    "orthopadie": "orthopaedist",
+    "hautarzt": "dermatologist",
+    "augenheilkunde": "ophthalmologist",
+    "frauenarzt": "gynaecologist",
+    "psychologe": "psychologist",
     "radiologe": "radiologist",
-    "urologe": "urologist",
-    "kardiologe": "cardiologist",
-    "physiotherapeut": "physiotherapist",
+    "urologie": "urologist",
+    "kardiologie": "cardiologist",
+    "physiotherapie": "physiotherapist",
 }
 
 

@@ -29,6 +29,7 @@ confirmation argument. See docs/safety.md before touching it.
 """
 from __future__ import annotations
 
+import copy
 import random
 import threading
 import time
@@ -75,6 +76,12 @@ class _Throttle:
             if gap > 0:
                 time.sleep(gap + random.uniform(0, self.jitter))
             self._last[host] = time.monotonic()
+
+
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+_NOMINATIM = _Throttle(min_interval=1.1, jitter=0.2)
+_PLACES: dict[tuple[str, str], dict] = {}
+_PLACES_LOCK = threading.Lock()
 
 
 class DoctolibClient:
@@ -140,17 +147,26 @@ class DoctolibClient:
 
         The bounding box is what actually filters results, so we carry it verbatim.
         """
-        r = self._http.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": f"{city}, {self.country.upper()}", "format": "json", "limit": 1},
-            headers={"User-Agent": "doctolib-mcp/0.1 (personal appointment search)"},
-        )
-        r.raise_for_status()
-        hits = r.json()
-        if not hits:
-            raise DoctolibError(f"could not geocode {city!r}")
-        g = hits[0]
-        south, north, west, east = (float(x) for x in g["boundingbox"])
+        key = (self.country, city.strip().lower())
+        with _PLACES_LOCK:
+            if key in _PLACES:
+                return copy.deepcopy(_PLACES[key])
+            _NOMINATIM.wait(NOMINATIM_URL)
+            r = self._http.get(
+                NOMINATIM_URL,
+                params={"q": f"{city}, {self.country.upper()}", "format": "json", "limit": 1},
+                headers={"User-Agent": "doctolib-mcp/0.1 (personal appointment search)"},
+            )
+            r.raise_for_status()
+            hits = r.json()
+            if not hits:
+                raise DoctolibError(f"could not geocode {city!r}")
+            g = hits[0]
+            south, north, west, east = (float(x) for x in g["boundingbox"])
+            _PLACES[key] = self._place(city, g, south, north, west, east)
+            return copy.deepcopy(_PLACES[key])
+
+    def _place(self, city: str, g: dict, south: float, north: float, west: float, east: float) -> dict:
         return {
             "name": city.title(),
             "slug": city.lower().replace(" ", "-"),

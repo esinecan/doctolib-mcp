@@ -35,6 +35,7 @@ plain search falls back to the anonymous public view instead of opening a browse
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -90,6 +91,48 @@ def _profile_dir(country: str) -> Path:
     return d
 
 
+def _session_cookies_path(country: str) -> Path:
+    return _profile_dir(country) / "session_cookies.json"
+
+
+def _save_session_cookies(ctx, country: str) -> None:
+    """Persist context cookies (including session-only cookies) to a 0600 JSON file."""
+    if not hasattr(ctx, "cookies"):
+        return
+    try:
+        cookies = ctx.cookies()
+        fd = os.open(
+            str(_session_cookies_path(country)),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cookies, fh)
+    except Exception:
+        pass
+
+
+def _restore_session_cookies(ctx, country: str) -> None:
+    """Restore any missing cookies from session_cookies.json into the context."""
+    path = SESSION_ROOT / country / "session_cookies.json"
+    if not path.exists() or not hasattr(ctx, "add_cookies"):
+        return
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        existing = {
+            (c.get("name"), c.get("domain"), c.get("path"))
+            for c in (ctx.cookies() if hasattr(ctx, "cookies") else [])
+        }
+        missing = [
+            c for c in saved
+            if (c.get("name"), c.get("domain"), c.get("path")) not in existing
+        ]
+        if missing:
+            ctx.add_cookies(missing)
+    except Exception:
+        pass
+
+
 def _require_playwright():
     try:
         from playwright.sync_api import sync_playwright  # noqa: F401
@@ -133,6 +176,7 @@ def login(country: str = "de", timeout_s: int = 300) -> dict:
         ctx = p.chromium.launch_persistent_context(
             user_data_dir=str(_profile_dir(country)),
             headless=False,
+            channel="chromium",
             args=["--disable-blink-features=AutomationControlled"],
             viewport={"width": 1280, "height": 900},
         )
@@ -145,6 +189,7 @@ def login(country: str = "de", timeout_s: int = 300) -> dict:
         while time.monotonic() < deadline:
             if _is_authed(ctx, base):
                 authed = True
+                _save_session_cookies(ctx, country)
                 break
             time.sleep(2)
         ctx.close()
@@ -174,9 +219,10 @@ def _probe(country: str) -> bool:
     try:
         with sync_playwright() as p:
             ctx = p.chromium.launch_persistent_context(
-                user_data_dir=str(_profile_dir(country)), headless=True,
+                user_data_dir=str(_profile_dir(country)), headless=True, channel="chromium",
             )
             try:
+                _restore_session_cookies(ctx, country)
                 return _is_authed(ctx, base)
             finally:
                 ctx.close()
@@ -220,9 +266,10 @@ def cookie_header(country: str = "de") -> str:
     host = base.split("://", 1)[1]
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
-            user_data_dir=str(_profile_dir(country)), headless=True,
+            user_data_dir=str(_profile_dir(country)), headless=True, channel="chromium",
         )
         try:
+            _restore_session_cookies(ctx, country)
             if not _is_authed(ctx, base):
                 raise NotLoggedIn(_NO_SESSION)
             cookies = ctx.cookies(base)
@@ -535,9 +582,10 @@ def _authed_request_once(
     is_write = method.upper() not in ("GET", "HEAD")
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
-            user_data_dir=str(_profile_dir(country)), headless=True,
+            user_data_dir=str(_profile_dir(country)), headless=True, channel="chromium",
         )
         try:
+            _restore_session_cookies(ctx, country)
             if not _is_authed(ctx, base):
                 raise NotLoggedIn(_NO_SESSION)
 
@@ -557,6 +605,7 @@ def _authed_request_once(
                                     {"path": path, "method": method.upper(), "body": json_body})
                 status_code = out["status"]
                 body = out["data"]
+            _save_session_cookies(ctx, country)
         finally:
             ctx.close()
     if status_code >= 400:
@@ -623,8 +672,9 @@ class AuthedBrowser:
         self._pw = sync_playwright().start()
         try:
             self._ctx = self._pw.chromium.launch_persistent_context(
-                user_data_dir=str(_profile_dir(self.country)), headless=True,
+                user_data_dir=str(_profile_dir(self.country)), headless=True, channel="chromium",
             )
+            _restore_session_cookies(self._ctx, self.country)
             if not _is_authed(self._ctx, self.base):
                 raise NotLoggedIn(_NO_SESSION)
             self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
@@ -641,6 +691,8 @@ class AuthedBrowser:
     def _teardown(self) -> None:
         try:
             if self._ctx is not None:
+                if self._page is not None:
+                    _save_session_cookies(self._ctx, self.country)
                 self._ctx.close()
         finally:
             if self._pw is not None:

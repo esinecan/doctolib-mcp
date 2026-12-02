@@ -152,11 +152,16 @@ class DoctolibClient:
             if key in _PLACES:
                 return copy.deepcopy(_PLACES[key])
             _NOMINATIM.wait(NOMINATIM_URL)
-            r = self._http.get(
+            # Construct a standalone Request rather than calling self._http.get() so
+            # client-wide Doctolib headers (especially the session Cookie and Referer)
+            # are never merged and leaked to Nominatim.
+            req = httpx.Request(
+                "GET",
                 NOMINATIM_URL,
                 params={"q": f"{city}, {self.country.upper()}", "format": "json", "limit": 1},
                 headers={"User-Agent": "doctolib-mcp/0.1 (personal appointment search)"},
             )
+            r = self._http.send(req)
             r.raise_for_status()
             hits = r.json()
             if not hits:

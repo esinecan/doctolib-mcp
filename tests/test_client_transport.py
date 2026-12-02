@@ -88,6 +88,34 @@ def test_no_cookie_means_anonymous_and_no_cookie_header():
         c.close()
 
 
+def test_resolve_place_does_not_leak_doctolib_cookie_or_referer_to_nominatim(make_client):
+    """Nominatim is a third-party host; an authenticated DoctolibClient must never forward
+    its Doctolib session Cookie or Referer header when geocoding a city."""
+    seen: list[httpx.Request] = []
+    nominatim = [{"lat": "52.5170", "lon": "13.3889", "boundingbox": ["52.35", "52.68", "13.09", "13.76"]}]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if req.url.host == "nominatim.openstreetmap.org":
+            return httpx.Response(200, json=nominatim)
+        return httpx.Response(206, json={"total": 0, "healthcareProviders": []})
+
+    c = make_client(handler, country="de", cookie="sid=secret; datadome=xyz")
+    c.search("hausarzt", city="Berlin")
+
+    nom_reqs = [r for r in seen if r.url.host == "nominatim.openstreetmap.org"]
+    doc_reqs = [r for r in seen if r.url.host == "www.doctolib.de"]
+    assert len(nom_reqs) == 1
+    assert len(doc_reqs) == 1
+
+    assert "cookie" not in nom_reqs[0].headers
+    assert "referer" not in nom_reqs[0].headers
+    assert "doctolib-mcp/" in nom_reqs[0].headers.get("user-agent", "")
+
+    assert doc_reqs[0].headers.get("cookie") == "sid=secret; datadome=xyz"
+    assert doc_reqs[0].headers.get("referer") == "https://www.doctolib.de/"
+
+
 # --------------------------------------------------------------------------- #
 # _Throttle: per-host minimum interval
 # --------------------------------------------------------------------------- #
